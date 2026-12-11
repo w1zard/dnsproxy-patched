@@ -1,0 +1,797 @@
+diff --git a/README-PATCHES.md b/README-PATCHES.md
+new file mode 100644
+index 0000000..d70e732
+--- /dev/null
++++ b/README-PATCHES.md
+@@ -0,0 +1,62 @@
++# dnsproxy-patched
++
++Fork of [AdguardTeam/dnsproxy](https://github.com/AdguardTeam/dnsproxy)
++v0.81.4 (commit f214e79) with two local patches, used via a `replace`
++directive in a self-built AdGuardHome v0.107.77 image
++(`adguardhome:custom-20s-idle-persist`).
++
++## Patch 1: 20s TCP/DoT idle timeout
++
++Upstream closes idle DNS-over-TCP/TLS connections after the shared
++`defaultTimeout` (10s). Android Private DNS reconnects constantly at
++10s; 20s halves the churn without touching upstream/write/QUIC
++timeouts.
++
++- `proxy/proxy.go`: new `tcpIdleTimeout = 20 * time.Second` constant.
++- `proxy/servertcp.go`: serving-loop read deadline uses it.
++
++## Patch 2: cache persistence
++
++The in-memory cache is dumped to disk every 60s (when dirty) and on
++shutdown, and reloaded at startup, so a container restart no longer
++forces a cold-cache rebuild through rate-limited public upstreams
++(measured: ~3,000 entries restored per host, dump file 0.65–1.16 MB).
++
++Enabled only when `AGH_CACHE_PERSIST_PATH` is set; unset means
++behavior identical to upstream. Entries keep their packed form
++(absolute expiry + DNS message + upstream address), so expiry and
++optimistic-cache semantics survive the round trip. A shadow index
++mirrors both LRUs because `glcache.Cache` exposes no iteration.
++Persistence is gated to caches ≥ 1 MiB so AdGuardHome's internal
++4 KiB proxy cannot clobber the main dump.
++
++- `proxy/cachepersist.go`: dump/load, atomic rename, CRC32 check,
++  corrupt file means cold start, never a startup failure.
++- `proxy/cache.go`: shadow-index sync points, load + persist loop
++  start in `initCache`.
++- `proxy/proxy.go`: dump on `Shutdown`.
++- `proxy/cachepersist_internal_test.go`: unit tests (round-trip,
++  expiry filtering, corrupt files, disabled, shadow sync, size gate).
++
++Verified 2026-12-11: unit tests pass, full `proxy` package tests
++pass, 13/13 mutation tests killed, 11/11 end-to-end cases pass
++(cold start, SIGTERM/SIGKILL survival, dead-upstream cache serving,
++corrupt dump, env unset, block rule overriding restored cache,
++20s idle intact, dump permissions 600).
++
++## Usage in AdGuardHome
++
++```go
++// go.mod
++replace github.com/AdguardTeam/dnsproxy => ./dnsproxy-patched
++```
++
++```yaml
++# docker-compose
++environment:
++  - AGH_CACHE_PERSIST_PATH=/opt/adguardhome/work/cache-dump.bin
++```
++
++## License
++
++GPL-3.0, same as upstream dnsproxy.
+diff --git a/proxy/cache.go b/proxy/cache.go
+index 49a2551..d0b9d28 100644
+--- a/proxy/cache.go
++++ b/proxy/cache.go
+@@ -46,6 +46,16 @@ type cache struct {
+ 	// optimisticMaxAge is the maximum time entries remain in the cache when
+ 	// cache is optimistic.
+ 	optimisticMaxAge time.Duration
++
++	// persistPath, shadow, shadowSubnet, shadowMu, and shadowDirty
++	// implement cache persistence; see cachepersist.go.  persistPath is
++	// empty when persistence is disabled, and the shadow indexes then
++	// stay empty.
++	persistPath  string
++	shadowMu     sync.Mutex
++	shadow       map[string][]byte
++	shadowSubnet map[string][]byte
++	shadowDirty  bool
+ }
+ 
+ // cacheItem is a single cache entry.  It's a helper type to aggregate the
+@@ -181,6 +191,14 @@ func (p *Proxy) initCache() {
+ 		optimistic:       p.CacheOptimistic,
+ 	})
+ 	p.shortFlighter = newOptimisticResolver(p)
++
++	if p.cache.persistPath != "" {
++		n := p.cache.loadCache()
++		p.logger.Info("cache persist loaded", "entries", n,
++			"path", p.cache.persistPath)
++
++		go p.persistLoop()
++	}
+ }
+ 
+ // cacheConfig is the configuration structure for [cache].
+@@ -213,6 +231,9 @@ func newCache(conf *cacheConfig) (c *cache) {
+ 		optimistic:          conf.optimistic,
+ 		optimisticTTL:       conf.optimisticTTL,
+ 		optimisticMaxAge:    conf.optimisticMaxAge,
++		persistPath:         cachePersistPathForSize(conf.size),
++		shadow:              map[string][]byte{},
++		shadowSubnet:        map[string][]byte{},
+ 	}
+ 
+ 	if conf.withECS {
+@@ -241,6 +262,7 @@ func (c *cache) get(req *dns.Msg) (ci *cacheItem, expired bool, key []byte) {
+ 
+ 	if ci, expired = c.unpackItem(data, req); ci == nil {
+ 		c.items.Del(key)
++		c.shadowDel(false, key)
+ 	}
+ 
+ 	return ci, expired, key
+@@ -301,6 +323,7 @@ func (c *cache) getWithSubnet(req *dns.Msg, n *net.IPNet) (ci *cacheItem, expire
+ 
+ 	if ci, expired = c.unpackItem(data, req); ci == nil {
+ 		c.itemsWithSubnet.Del(k)
++		c.shadowDel(true, k)
+ 	}
+ 
+ 	return ci, expired, k
+@@ -341,6 +364,7 @@ func (c *cache) set(req, m *dns.Msg, u upstream.Upstream, l *slog.Logger) {
+ 	defer c.itemsLock.Unlock()
+ 
+ 	c.items.Set(key, packed)
++	c.shadowSet(false, key, packed)
+ }
+ 
+ // setWithSubnet stores response and upstream with subnet in the cache.  The
+@@ -360,6 +384,7 @@ func (c *cache) setWithSubnet(req, m *dns.Msg, u upstream.Upstream, n *net.IPNet
+ 	defer c.itemsWithSubnetLock.Unlock()
+ 
+ 	c.itemsWithSubnet.Set(key, packed)
++	c.shadowSet(true, key, packed)
+ }
+ 
+ // clearItems empties the simple cache.
+@@ -368,6 +393,7 @@ func (c *cache) clearItems() {
+ 	defer c.itemsLock.Unlock()
+ 
+ 	c.items.Clear()
++	c.shadowClear(false)
+ }
+ 
+ // clearItemsWithSubnet empties the subnet cache, if any.
+@@ -381,6 +407,7 @@ func (c *cache) clearItemsWithSubnet() {
+ 	defer c.itemsWithSubnetLock.Unlock()
+ 
+ 	c.itemsWithSubnet.Clear()
++	c.shadowClear(true)
+ }
+ 
+ // cacheTTL returns the number of seconds for which m is valid to be cached.
+diff --git a/proxy/cachepersist.go b/proxy/cachepersist.go
+new file mode 100644
+index 0000000..c6f8a0e
+--- /dev/null
++++ b/proxy/cachepersist.go
+@@ -0,0 +1,305 @@
++package proxy
++
++// Cache persistence (local patch, 2026-12-11).
++//
++// The in-memory cache is dumped to disk periodically and on shutdown,
++// and reloaded at startup, so a container restart no longer forces a
++// cold-cache rebuild through rate-limited public upstreams.
++//
++// Enabled only when the AGH_CACHE_PERSIST_PATH environment variable is
++// set; otherwise every function here is a no-op and behavior is
++// identical to upstream.  Entries keep their packed form (absolute
++// expiry timestamp + DNS message + upstream address, see cacheItem.pack),
++// so expiry and optimistic-cache semantics survive the round trip
++// unchanged.  A shadow index (key -> packed) mirrors both LRUs because
++// glcache.Cache exposes no iteration.
++
++import (
++	"bytes"
++	"encoding/binary"
++	"hash/crc32"
++	"os"
++	"path/filepath"
++	"time"
++)
++
++const (
++	cachePersistEnv     = "AGH_CACHE_PERSIST_PATH"
++	cachePersistMagic   = "AGHCACHE"
++	cachePersistVersion = 1
++	cachePersistPeriod  = 60 * time.Second
++)
++
++func cachePersistPath() (path string) {
++	return os.Getenv(cachePersistEnv)
++}
++
++// cachePersistMinSize gates persistence to the main proxy cache.
++// AdGuardHome also creates an internal proxy (PTR/updater lookups)
++// with a 4 KiB cache; if it shared the dump file, its periodic dump
++// would clobber the main cache dump with a handful of entries.
++const cachePersistMinSize = 1 << 20
++
++func cachePersistPathForSize(size int) (path string) {
++	if size < cachePersistMinSize {
++		return ""
++	}
++
++	return cachePersistPath()
++}
++
++// shadowSet records a packed entry in the shadow index.  subnet selects
++// the ECS-subnet index.
++func (c *cache) shadowSet(subnet bool, key, packed []byte) {
++	if c.persistPath == "" {
++		return
++	}
++
++	c.shadowMu.Lock()
++	defer c.shadowMu.Unlock()
++
++	if subnet {
++		c.shadowSubnet[string(key)] = packed
++	} else {
++		c.shadow[string(key)] = packed
++	}
++
++	c.shadowDirty = true
++}
++
++// shadowDel drops a key from the shadow index.
++func (c *cache) shadowDel(subnet bool, key []byte) {
++	if c.persistPath == "" {
++		return
++	}
++
++	c.shadowMu.Lock()
++	defer c.shadowMu.Unlock()
++
++	if subnet {
++		delete(c.shadowSubnet, string(key))
++	} else {
++		delete(c.shadow, string(key))
++	}
++
++	c.shadowDirty = true
++}
++
++// shadowClear empties one shadow index.
++func (c *cache) shadowClear(subnet bool) {
++	if c.persistPath == "" {
++		return
++	}
++
++	c.shadowMu.Lock()
++	defer c.shadowMu.Unlock()
++
++	if subnet {
++		c.shadowSubnet = map[string][]byte{}
++	} else {
++		c.shadow = map[string][]byte{}
++	}
++
++	c.shadowDirty = true
++}
++
++// entryExpiredBeyondUse reports whether a packed entry is past the
++// point unpackItem would ever return it: expiry plus optimistic max
++// age (or plain expiry when optimistic caching is off).
++func (c *cache) entryExpiredBeyondUse(packed []byte, now time.Time) (dead bool) {
++	if len(packed) < expTimeSz {
++		return true
++	}
++
++	expire := time.Unix(int64(binary.BigEndian.Uint32(packed[:expTimeSz])), 0)
++	if !c.optimistic {
++		return now.After(expire)
++	}
++
++	return now.After(expire.Add(c.optimisticMaxAge))
++}
++
++// dumpCache serializes both shadow indexes to the persist path
++// atomically (write temp file, fsync, rename).  Dead entries are
++// pruned from the shadow indexes as a side effect.
++func (c *cache) dumpCache() (n int, err error) {
++	if c.persistPath == "" {
++		return 0, nil
++	}
++
++	now := time.Now()
++
++	c.shadowMu.Lock()
++	var buf bytes.Buffer
++	buf.WriteString(cachePersistMagic)
++	buf.WriteByte(cachePersistVersion)
++	_ = binary.Write(&buf, binary.BigEndian, uint32(now.Unix()))
++
++	writeIndex := func(id byte, idx map[string][]byte) {
++		for k, packed := range idx {
++			if c.entryExpiredBeyondUse(packed, now) {
++				delete(idx, k)
++
++				continue
++			}
++
++			buf.WriteByte(id)
++			_ = binary.Write(&buf, binary.BigEndian, uint16(len(k)))
++			buf.WriteString(k)
++			_ = binary.Write(&buf, binary.BigEndian, uint16(len(packed)))
++			buf.Write(packed)
++			n++
++		}
++	}
++	writeIndex(0, c.shadow)
++	writeIndex(1, c.shadowSubnet)
++	c.shadowDirty = false
++	c.shadowMu.Unlock()
++
++	_ = binary.Write(&buf, binary.BigEndian, crc32.ChecksumIEEE(buf.Bytes()))
++
++	tmp := c.persistPath + ".tmp"
++	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
++	if err != nil {
++		return 0, err
++	}
++
++	if _, err = f.Write(buf.Bytes()); err != nil {
++		_ = f.Close()
++
++		return 0, err
++	}
++
++	if err = f.Sync(); err != nil {
++		_ = f.Close()
++
++		return 0, err
++	}
++
++	if err = f.Close(); err != nil {
++		return 0, err
++	}
++
++	if err = os.Rename(tmp, c.persistPath); err != nil {
++		return 0, err
++	}
++
++	// Best-effort directory fsync so the rename itself is durable.
++	if dir, derr := os.Open(filepath.Dir(c.persistPath)); derr == nil {
++		_ = dir.Sync()
++		_ = dir.Close()
++	}
++
++	return n, nil
++}
++
++// loadCache restores a dump file into both LRUs and shadow indexes.
++// Any problem (missing file, bad magic, CRC mismatch, truncation)
++// results in a cold start with zero entries, never an error that
++// could block startup.
++func (c *cache) loadCache() (n int) {
++	if c.persistPath == "" {
++		return 0
++	}
++
++	data, err := os.ReadFile(c.persistPath)
++	if err != nil || len(data) < len(cachePersistMagic)+1+4+4 {
++		return 0
++	}
++
++	body, sum := data[:len(data)-4], binary.BigEndian.Uint32(data[len(data)-4:])
++	if crc32.ChecksumIEEE(body) != sum {
++		return 0
++	}
++
++	r := bytes.NewReader(body)
++	magic := make([]byte, len(cachePersistMagic))
++	if _, err = r.Read(magic); err != nil || string(magic) != cachePersistMagic {
++		return 0
++	}
++
++	version, err := r.ReadByte()
++	if err != nil || version != cachePersistVersion {
++		return 0
++	}
++
++	var created uint32
++	if err = binary.Read(r, binary.BigEndian, &created); err != nil {
++		return 0
++	}
++
++	now := time.Now()
++
++	for r.Len() > 0 {
++		id, err := r.ReadByte()
++		if err != nil {
++			break
++		}
++
++		var keyLen, valLen uint16
++		if err = binary.Read(r, binary.BigEndian, &keyLen); err != nil {
++			break
++		}
++
++		key := make([]byte, keyLen)
++		if _, err = r.Read(key); err != nil {
++			break
++		}
++
++		if err = binary.Read(r, binary.BigEndian, &valLen); err != nil {
++			break
++		}
++
++		packed := make([]byte, valLen)
++		if _, err = r.Read(packed); err != nil {
++			break
++		}
++
++		if c.entryExpiredBeyondUse(packed, now) {
++			continue
++		}
++
++		switch id {
++		case 0:
++			c.items.Set(key, packed)
++			c.shadow[string(key)] = packed
++		case 1:
++			if c.itemsWithSubnet == nil {
++				continue
++			}
++
++			c.itemsWithSubnet.Set(key, packed)
++			c.shadowSubnet[string(key)] = packed
++		default:
++			continue
++		}
++
++		n++
++	}
++
++	return n
++}
++
++// persistLoop dumps the cache every cachePersistPeriod while dirty.
++// It runs for the lifetime of the process; shutdown dumping is
++// handled separately in Proxy.Shutdown.
++func (p *Proxy) persistLoop() {
++	ticker := time.NewTicker(cachePersistPeriod)
++	defer ticker.Stop()
++
++	for range ticker.C {
++		p.cache.shadowMu.Lock()
++		dirty := p.cache.shadowDirty
++		p.cache.shadowMu.Unlock()
++
++		if !dirty {
++			continue
++		}
++
++		if n, err := p.cache.dumpCache(); err != nil {
++			p.logger.Warn("cache persist dump failed", "err", err)
++		} else {
++			p.logger.Debug("cache persist dump", "entries", n)
++		}
++	}
++}
+diff --git a/proxy/cachepersist_internal_test.go b/proxy/cachepersist_internal_test.go
+new file mode 100644
+index 0000000..8ceba16
+--- /dev/null
++++ b/proxy/cachepersist_internal_test.go
+@@ -0,0 +1,272 @@
++package proxy
++
++import (
++	"encoding/binary"
++	"hash/crc32"
++	"net"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"github.com/miekg/dns"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++// newPersistTestCache returns a cache with persistence enabled at path.
++func newPersistTestCache(t *testing.T, path string, optimistic bool) (c *cache) {
++	t.Helper()
++
++	c = newCache(&cacheConfig{
++		size:             1 << 20,
++		optimisticTTL:    testOptimisticTTL,
++		optimisticMaxAge: testOptimisticMaxAge,
++		withECS:          true,
++		optimistic:       optimistic,
++	})
++	c.persistPath = path
++
++	return c
++}
++
++func persistTestReq(name string) (req, resp *dns.Msg) {
++	req = (&dns.Msg{}).SetQuestion(name, dns.TypeA)
++	resp = (&dns.Msg{
++		Answer: []dns.RR{&dns.A{
++			Hdr: dns.RR_Header{Name: name, Rrtype: dns.TypeA,
++				Class: dns.ClassINET, Ttl: 3600},
++			A: net.IP{1, 2, 3, 4},
++		}},
++	}).SetReply(req)
++
++	return req, resp
++}
++
++// packedWithExpiry crafts a packed entry expiring at the given time.
++func packedWithExpiry(t *testing.T, name string, expire time.Time) (packed []byte) {
++	t.Helper()
++
++	_, resp := persistTestReq(name)
++	item := &cacheItem{m: resp, u: testUpsAddr, ttl: 3600}
++	packed = item.pack()
++	binary.BigEndian.PutUint32(packed[:expTimeSz], uint32(expire.Unix()))
++
++	return packed
++}
++
++func TestCachePersist_roundTrip(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "cache-dump.bin")
++	c := newPersistTestCache(t, path, true)
++
++	req, resp := persistTestReq("example.com.")
++	c.set(req, resp, upstreamWithAddr, testLogger)
++
++	subnet := &net.IPNet{IP: net.IP{117, 136, 111, 0},
++		Mask: net.CIDRMask(24, 32)}
++	req2, resp2 := persistTestReq("subnet.example.com.")
++	c.setWithSubnet(req2, resp2, upstreamWithAddr, subnet, testLogger)
++
++	n, err := c.dumpCache()
++	require.NoError(t, err)
++	assert.Equal(t, 2, n)
++
++	// No temp file left behind.
++	_, err = os.Stat(path + ".tmp")
++	assert.True(t, os.IsNotExist(err))
++
++	c2 := newPersistTestCache(t, path, true)
++	assert.Equal(t, 2, c2.loadCache())
++
++	ci, expired, _ := c2.get(req)
++	require.NotNil(t, ci)
++	assert.False(t, expired)
++	require.Len(t, ci.m.Answer, 1)
++	assert.Equal(t, "1.2.3.4", ci.m.Answer[0].(*dns.A).A.String())
++	assert.Equal(t, testUpsAddr, ci.u)
++
++	ci2, expired2, _ := c2.getWithSubnet(req2, subnet)
++	require.NotNil(t, ci2)
++	assert.False(t, expired2)
++
++	// Loaded entries are in the shadow indexes, so a second dump
++	// round-trips them again.
++	n, err = c2.dumpCache()
++	require.NoError(t, err)
++	assert.Equal(t, 2, n)
++}
++
++func TestCachePersist_expiryFiltering(t *testing.T) {
++	now := time.Now()
++	testCases := []struct {
++		name       string
++		optimistic bool
++		expire     time.Time
++		wantLoaded int
++	}{{
++		name:       "fresh",
++		optimistic: true,
++		expire:     now.Add(time.Hour),
++		wantLoaded: 1,
++	}, {
++		name:       "expired_within_optimistic_max_age",
++		optimistic: true,
++		expire:     now.Add(-time.Minute),
++		wantLoaded: 1,
++	}, {
++		name:       "expired_beyond_optimistic_max_age",
++		optimistic: true,
++		expire:     now.Add(-testOptimisticMaxAge - time.Hour),
++		wantLoaded: 0,
++	}, {
++		name:       "expired_optimistic_off",
++		optimistic: false,
++		expire:     now.Add(-time.Minute),
++		wantLoaded: 0,
++	}}
++
++	for _, tc := range testCases {
++		t.Run(tc.name, func(t *testing.T) {
++			path := filepath.Join(t.TempDir(), "cache-dump.bin")
++			c := newPersistTestCache(t, path, tc.optimistic)
++
++			req, _ := persistTestReq("example.com.")
++			packed := packedWithExpiry(t, "example.com.", tc.expire)
++			key := msgToKey(req)
++			c.items.Set(key, packed)
++			c.shadow[string(key)] = packed
++
++			_, err := c.dumpCache()
++			require.NoError(t, err)
++
++			c2 := newPersistTestCache(t, path, tc.optimistic)
++			assert.Equal(t, tc.wantLoaded, c2.loadCache())
++		})
++	}
++}
++
++func TestCachePersist_corruptFiles(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "cache-dump.bin")
++	c := newPersistTestCache(t, path, true)
++	req, resp := persistTestReq("example.com.")
++	c.set(req, resp, upstreamWithAddr, testLogger)
++	_, err := c.dumpCache()
++	require.NoError(t, err)
++
++	good, err := os.ReadFile(path)
++	require.NoError(t, err)
++
++	flip := func(b []byte, i int) (out []byte) {
++		out = append([]byte{}, b...)
++		out[i] ^= 0xff
++
++		return out
++	}
++
++	// flipFixCRC flips a byte and recomputes the CRC, so only the
++	// specific header check under test can reject the file.
++	flipFixCRC := func(b []byte, i int) (out []byte) {
++		out = flip(b, i)
++		body := out[:len(out)-4]
++		binary.BigEndian.PutUint32(out[len(out)-4:],
++			crc32.ChecksumIEEE(body))
++
++		return out
++	}
++
++	testCases := []struct {
++		name string
++		data []byte
++	}{
++		{"missing", nil},
++		{"empty", []byte{}},
++		{"bad_magic", flipFixCRC(good, 0)},
++		{"bad_version", flipFixCRC(good, len(cachePersistMagic))},
++		{"corrupt_body_crc", flip(good, len(good)/2)},
++		{"truncated", good[:len(good)/2]},
++		{"garbage", []byte("not a cache dump at all, just text......")},
++	}
++
++	for _, tc := range testCases {
++		t.Run(tc.name, func(t *testing.T) {
++			p := filepath.Join(t.TempDir(), "cache-dump.bin")
++			if tc.data != nil {
++				require.NoError(t, os.WriteFile(p, tc.data, 0o600))
++			}
++
++			c2 := newPersistTestCache(t, p, true)
++			assert.Equal(t, 0, c2.loadCache())
++		})
++	}
++}
++
++func TestCachePersist_disabled(t *testing.T) {
++	c := newCache(&cacheConfig{size: 1 << 20, withECS: true})
++	require.Empty(t, c.persistPath)
++
++	req, resp := persistTestReq("example.com.")
++	c.set(req, resp, upstreamWithAddr, testLogger)
++	assert.Empty(t, c.shadow)
++
++	n, err := c.dumpCache()
++	require.NoError(t, err)
++	assert.Equal(t, 0, n)
++	assert.Equal(t, 0, c.loadCache())
++}
++
++func TestCachePersist_shadowSync(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "cache-dump.bin")
++	c := newPersistTestCache(t, path, true)
++
++	req, resp := persistTestReq("example.com.")
++	c.set(req, resp, upstreamWithAddr, testLogger)
++	assert.Len(t, c.shadow, 1)
++	assert.True(t, c.shadowDirty)
++
++	// Clear empties the shadow index too.
++	c.clearItems()
++	assert.Empty(t, c.shadow)
++
++	// Re-add, then simulate a dead entry being deleted by get.
++	c.set(req, resp, upstreamWithAddr, testLogger)
++	dead := packedWithExpiry(t, "example.com.",
++		time.Now().Add(-testOptimisticMaxAge-time.Hour))
++	key := msgToKey(req)
++	c.items.Set(key, dead)
++	c.shadow[string(key)] = dead
++
++	ci, _, _ := c.get(req)
++	assert.Nil(t, ci)
++	_, inShadow := c.shadow[string(key)]
++	assert.False(t, inShadow)
++}
++
++func TestCachePersist_dumpPrunesDead(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "cache-dump.bin")
++	c := newPersistTestCache(t, path, true)
++
++	req, resp := persistTestReq("fresh.example.com.")
++	c.set(req, resp, upstreamWithAddr, testLogger)
++
++	deadReq, _ := persistTestReq("dead.example.com.")
++	dead := packedWithExpiry(t, "dead.example.com.",
++		time.Now().Add(-testOptimisticMaxAge-time.Hour))
++	c.shadow[string(msgToKey(deadReq))] = dead
++	assert.Len(t, c.shadow, 2)
++
++	n, err := c.dumpCache()
++	require.NoError(t, err)
++	assert.Equal(t, 1, n)
++	assert.Len(t, c.shadow, 1)
++	assert.False(t, c.shadowDirty)
++}
++
++func TestCachePersist_smallCacheGated(t *testing.T) {
++	t.Setenv(cachePersistEnv, "/tmp/should-not-be-used.bin")
++
++	small := newCache(&cacheConfig{size: 4096, withECS: true})
++	assert.Empty(t, small.persistPath)
++
++	big := newCache(&cacheConfig{size: 32 << 20, withECS: true})
++	assert.Equal(t, "/tmp/should-not-be-used.bin", big.persistPath)
++}
+diff --git a/proxy/proxy.go b/proxy/proxy.go
+index a39c565..202b5da 100644
+--- a/proxy/proxy.go
++++ b/proxy/proxy.go
+@@ -36,6 +36,11 @@ import (
+ 
+ const (
+ 	defaultTimeout   = 10 * time.Second
++	// tcpIdleTimeout is the idle timeout for serving DNS-over-TCP and
++	// DNS-over-TLS connections: a connection with no query for this long
++	// is closed by the server.  It is intentionally separate from
++	// defaultTimeout, which is shared by upstream, QUIC and write timeouts.
++	tcpIdleTimeout   = 20 * time.Second
+ 	minDNSPacketSize = 12 + 5
+ )
+ 
+@@ -390,6 +395,16 @@ func (p *Proxy) Shutdown(ctx context.Context) (err error) {
+ 		return nil
+ 	}
+ 
++	if p.cache != nil && p.cache.persistPath != "" {
++		if n, derr := p.cache.dumpCache(); derr != nil {
++			p.logger.WarnContext(ctx, "cache persist dump on shutdown failed",
++				"err", derr)
++		} else {
++			p.logger.InfoContext(ctx, "cache persist dumped on shutdown",
++				"entries", n)
++		}
++	}
++
+ 	errs := p.closeListeners(nil)
+ 
+ 	for _, u := range []*UpstreamConfig{
+diff --git a/proxy/servertcp.go b/proxy/servertcp.go
+index 614beca..8a02a35 100644
+--- a/proxy/servertcp.go
++++ b/proxy/servertcp.go
+@@ -144,7 +144,7 @@ func (p *Proxy) handleTCPConnection(
+ 	defer cancel()
+ 
+ 	for p.isStarted() {
+-		err := conn.SetDeadline(p.time.Now().Add(defaultTimeout))
++		err := conn.SetDeadline(p.time.Now().Add(tcpIdleTimeout))
+ 		if err != nil {
+ 			// Consider deadline errors non-critical.
+ 			logWithNonCrit(ctx, err, "setting deadline", ProtoTCP, p.logger)
